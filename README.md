@@ -32,7 +32,7 @@ any completions, the files listed in [Shell completion](#shell-completion) below
 
 ```
 ovpm start [name]              Start a VPN, auto-syncing profiles/ first
-                                (prompts if name omitted)
+                                when run as root (prompts if name omitted)
 ovpm stop                      Stop all running VPNs
 ovpm restart [name]            Stop then start a VPN (also auto-syncs)
 ovpm status                    Show systemd status for all VPN units
@@ -52,9 +52,17 @@ ovpm secret status              Show which secret each VPN would use
 ovpm completion {bash|zsh|fish} Print a shell completion script
 ```
 
-`start` / `stop` / `restart` / `status` / `sync` / `edit` / `remove` need root
-(`sudo ovpm ...`), since `/etc/openvpn/client` is root-owned. `list` and `secret *`
-only touch your own profiles/secrets directory and don't need root.
+`sync` / `edit` / `remove` need root (`sudo ovpm ...`) — they write directly to
+root-owned files under `/etc/openvpn/client`. `start` / `stop` / `restart` / `status`
+don't gate on root themselves; they just call `systemctl`, so whether you need `sudo`
+depends on your own system's systemd/polkit policy for managing units — the same as
+running `systemctl start openvpn-client@name` directly. `list` and `secret *` only
+touch your own profiles/secrets directory and never need root.
+
+Since new profiles/secrets only get auto-installed by `start` when it's run as root
+(installed files are root-owned `600`, unreadable otherwise), if `start` doesn't need
+`sudo` on your system, run `sudo ovpm sync` once after dropping in something new —
+after that, plain `ovpm start` picks it up.
 
 ## Adding configs: directory-drop + `sync`
 

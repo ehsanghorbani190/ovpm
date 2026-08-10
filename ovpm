@@ -25,8 +25,8 @@ usage() {
 Usage: ovpm <command> [args]
 
 Commands:
-  start [name]              Start a VPN (auto-syncs profiles/ first;
-                             prompts if name omitted)
+  start [name]              Start a VPN (auto-syncs profiles/ first when
+                             run as root; prompts if name omitted)
   stop                      Stop all running VPNs
   restart                   Stop then start a VPN (also auto-syncs)
   status                    Show systemd status for all VPN units
@@ -45,8 +45,12 @@ Commands:
 
   completion {bash|zsh|fish} Print a shell completion script
 
-start/stop/restart/status/sync/edit/remove require root (run via sudo).
-list/secret operate on your local profiles dir and don't need root.
+sync/edit/remove require root (run via sudo) -- they write directly to
+root-owned files under /etc/openvpn/client.
+start/stop/restart/status don't gate on root themselves; whether they
+need sudo depends on your system's own systemd/polkit policy for
+managing units, same as running systemctl directly.
+list/secret operate on your local profiles dir and never need root.
 
 Config dir: ${OVPM_CONFIG_DIR} (profiles/, secrets/)
 EOF
@@ -101,10 +105,16 @@ running_vpns() {
 
 start_vpn() {
   local vpn="${1:-}"
-  # Auto-sync any newly dropped profiles first (quiet: stays silent unless
-  # there's actually something to install), so starting a VPN never requires
-  # a separate manual `ovpm sync` step first.
-  cmd_sync --quiet
+  # Auto-sync any newly dropped profiles first, but only when actually
+  # running as root: start/stop/restart/status don't require root
+  # themselves (systemd/polkit already decide whether this user may
+  # manage these units), but installed .ovpn/.auth files are root-owned
+  # 600, so a plain `ovpm start` from a non-root shell can't read/write
+  # them for the sync check. In that case, just skip straight to
+  # starting whatever's already installed -- same as plain vpnctl always
+  # did. Run `sudo ovpm sync` (or `sudo ovpm start`) to pick up new
+  # profiles.
+  [[ $EUID -eq 0 ]] && cmd_sync --quiet
   [[ -z "$vpn" ]] && vpn="$(select_vpn)"
   echo "Starting VPN: $vpn" >&2
   systemctl start "${UNIT_PREFIX}${vpn}.service"
@@ -447,9 +457,13 @@ cmd_completion() {
 # ---- dispatch -----------------------------------------------------------------
 
 case "${1:-}" in
-  start)      require_root; start_vpn "${2:-}" ;;
-  stop)       require_root; stop_vpn ;;
-  restart)    require_root; restart_vpn "${2:-}" ;;
+  # start/stop/restart/status don't gate on root themselves -- they just
+  # call systemctl and let systemd/polkit decide what this user may do,
+  # same as plain vpnctl always did. sync/edit/remove genuinely need root
+  # since they read/write root-owned files under /etc/openvpn/client directly.
+  start)      start_vpn "${2:-}" ;;
+  stop)       stop_vpn ;;
+  restart)    restart_vpn "${2:-}" ;;
   status)     status_vpn ;;
   list)       list_vpns ;;
   sync)       require_root; shift; cmd_sync "$@" ;;
