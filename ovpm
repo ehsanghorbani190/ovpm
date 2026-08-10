@@ -1,0 +1,395 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VPN_DIR="/etc/openvpn/client"
+UNIT_PREFIX="openvpn-client@"
+
+# ---- config/staging location -----------------------------------------------
+# Resolve the invoking user's home even when running under `sudo`, so
+# `sudo ovpm sync` still reads from the real user's staging dir instead of
+# root's. Falls back to $HOME when not run via sudo (or run as root directly).
+resolve_home() {
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    getent passwd "$SUDO_USER" | cut -d: -f6
+  else
+    echo "$HOME"
+  fi
+}
+
+OVPM_CONFIG_DIR="${OVPM_CONFIG_DIR:-$(resolve_home)/.config/ovpm}"
+INCOMING_DIR="${OVPM_CONFIG_DIR}/incoming"
+SECRETS_DIR="${OVPM_CONFIG_DIR}/secrets"
+
+usage() {
+  cat >&2 <<EOF
+Usage: ovpm <command> [args]
+
+Commands:
+  start [name]              Start a VPN (prompts if name omitted)
+  stop                      Stop all running VPNs
+  restart                   Stop then start a VPN
+  status                    Show systemd status for all VPN units
+  list                      List configured VPNs
+
+  sync [--dry-run]          Install *.ovpn from the staging dir into
+                             /etc/openvpn/client, wiring up secrets
+
+  edit [name]                Open a VPN's real .ovpn file in $EDITOR
+  remove [name]               Delete a VPN's .ovpn + .conf
+
+  secret set <name> <file>   Stage a per-config secret for one VPN
+  secret set-all <file>      Stage a shared secret used by all VPNs
+  secret unset <name>        Remove a per-config secret override
+  secret status              Show which secret each VPN would use
+
+  completion {bash|zsh|fish} Print a shell completion script
+
+start/stop/restart/status/sync/edit/remove require root (run via sudo).
+list/secret operate on your local staging dir and don't need root.
+
+Staging dir: ${OVPM_CONFIG_DIR}
+EOF
+  exit 1
+}
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    echo "This command requires root. Try: sudo ${0##*/} $*" >&2
+    exit 1
+  fi
+}
+
+# ---- core VPN listing / selection -------------------------------------------
+
+list_vpns() {
+  ls "$VPN_DIR"/*.conf 2>/dev/null \
+    | xargs -n1 basename \
+    | sed 's/\.conf$//'
+}
+
+select_vpn() {
+  mapfile -t vpns < <(list_vpns)
+
+  if [[ ${#vpns[@]} -eq 0 ]]; then
+    echo "No VPN configs found in $VPN_DIR" >&2
+    exit 1
+  fi
+
+  echo "Available VPNs:" >&2
+  select vpn in "${vpns[@]}"; do
+    if [[ -n "${vpn:-}" ]]; then
+      echo "$vpn"   # ONLY stdout value
+      return
+    fi
+    echo "Invalid selection" >&2
+  done
+}
+
+running_vpns() {
+  systemctl list-units --type=service --state=running \
+    | awk '{print $1}' \
+    | { grep "^${UNIT_PREFIX}" || true; } \
+    | sed "s/^${UNIT_PREFIX}//;s/\.service$//"
+}
+
+# ---- start/stop/restart/status ----------------------------------------------
+
+start_vpn() {
+  local vpn="${1:-}"
+  [[ -z "$vpn" ]] && vpn="$(select_vpn)"
+  echo "Starting VPN: $vpn" >&2
+  systemctl start "${UNIT_PREFIX}${vpn}.service"
+}
+
+stop_vpn() {
+  mapfile -t vpns < <(running_vpns)
+
+  if [[ ${#vpns[@]} -eq 0 ]]; then
+    echo "No OpenVPN clients are running" >&2
+    return
+  fi
+
+  for vpn in "${vpns[@]}"; do
+    echo "Stopping VPN: $vpn" >&2
+    systemctl stop "${UNIT_PREFIX}${vpn}.service"
+  done
+}
+
+restart_vpn() {
+  stop_vpn
+  start_vpn "${1:-}"
+}
+
+status_vpn() {
+  systemctl status "${UNIT_PREFIX}"* --no-pager
+}
+
+# ---- sync (directory-drop config install) -----------------------------------
+
+install_config() {
+  local name="$1" src="$2" dry_run="$3"
+  local dest="${VPN_DIR}/${name}.ovpn"
+  local conf="${VPN_DIR}/${name}.conf"
+  local per_secret="${SECRETS_DIR}/${name}.auth"
+  local shared_secret="${SECRETS_DIR}/shared.auth"
+
+  local secret_kind="none" secret_src="" secret_dest=""
+  if [[ -f "$per_secret" ]]; then
+    secret_kind="per-config"; secret_src="$per_secret"; secret_dest="${VPN_DIR}/${name}.auth"
+  elif [[ -f "$shared_secret" ]]; then
+    secret_kind="shared"; secret_src="$shared_secret"; secret_dest="${VPN_DIR}/shared.auth"
+  fi
+
+  local has_authline=false
+  grep -q '^auth-user-pass' "$src" && has_authline=true
+
+  if [[ "$dry_run" == true ]]; then
+    echo "[dry-run] would install ${name}.ovpn -> ${dest}"
+    echo "[dry-run] would link  ${conf} -> ${dest}"
+    if [[ "$secret_kind" != "none" && "$has_authline" == true ]]; then
+      echo "[dry-run] would use ${secret_kind} secret -> ${secret_dest}"
+    elif [[ "$has_authline" == true ]]; then
+      echo "[dry-run] no secret staged for ${name}; auth-user-pass left as-is"
+    fi
+    return 0
+  fi
+
+  install -D -m 600 -o root -g root "$src" "$dest"
+  ln -sfn "$dest" "$conf"
+
+  if [[ "$secret_kind" != "none" ]]; then
+    install -D -m 600 -o root -g root "$secret_src" "$secret_dest"
+    if [[ "$has_authline" == true ]]; then
+      sed -i "s|^auth-user-pass .*|auth-user-pass ${secret_dest}|" "$dest"
+    fi
+  fi
+
+  echo "Synced ${name} (secret: ${secret_kind})" >&2
+}
+
+cmd_sync() {
+  local dry_run=false
+  [[ "${1:-}" == "--dry-run" ]] && dry_run=true
+
+  mkdir -p "$INCOMING_DIR" "$SECRETS_DIR"
+
+  shopt -s nullglob
+  local files=("$INCOMING_DIR"/*.ovpn)
+  shopt -u nullglob
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No .ovpn files found in $INCOMING_DIR" >&2
+    return 0
+  fi
+
+  for src in "${files[@]}"; do
+    install_config "$(basename "$src" .ovpn)" "$src" "$dry_run"
+  done
+}
+
+# ---- edit / remove -----------------------------------------------------------
+
+cmd_edit() {
+  local vpn="${1:-}"
+  [[ -z "$vpn" ]] && vpn="$(select_vpn)"
+  local target="${VPN_DIR}/${vpn}.ovpn"
+  [[ -e "$target" ]] || { echo "No such VPN: $vpn" >&2; exit 1; }
+  "${EDITOR:-vi}" "$target"
+}
+
+cmd_remove() {
+  local vpn="${1:-}"
+  [[ -z "$vpn" ]] && vpn="$(select_vpn)"
+
+  if systemctl is-active --quiet "${UNIT_PREFIX}${vpn}.service" 2>/dev/null; then
+    echo "Stopping ${vpn} before removal..." >&2
+    systemctl stop "${UNIT_PREFIX}${vpn}.service"
+  fi
+
+  read -r -p "Remove ${vpn}.ovpn and ${vpn}.conf from ${VPN_DIR}? [y/N] " confirm
+  [[ "$confirm" =~ ^[Yy]$ ]] || { echo "Aborted." >&2; return 1; }
+
+  rm -f "${VPN_DIR}/${vpn}.conf" "${VPN_DIR}/${vpn}.ovpn"
+  echo "Removed ${vpn}" >&2
+}
+
+# ---- secrets ------------------------------------------------------------------
+
+secret_set() {
+  local name="$1" file="$2"
+  [[ -f "$file" ]] || { echo "No such file: $file" >&2; exit 1; }
+  mkdir -p "$SECRETS_DIR"
+  cp "$file" "${SECRETS_DIR}/${name}.auth"
+  chmod 600 "${SECRETS_DIR}/${name}.auth"
+  echo "Staged per-config secret for '${name}'. Run 'sudo ovpm sync' to apply." >&2
+}
+
+secret_set_all() {
+  local file="$1"
+  [[ -f "$file" ]] || { echo "No such file: $file" >&2; exit 1; }
+  mkdir -p "$SECRETS_DIR"
+  cp "$file" "${SECRETS_DIR}/shared.auth"
+  chmod 600 "${SECRETS_DIR}/shared.auth"
+  echo "Staged shared secret for all VPNs. Run 'sudo ovpm sync' to apply." >&2
+}
+
+secret_unset() {
+  local name="$1"
+  if [[ -f "${SECRETS_DIR}/${name}.auth" ]]; then
+    rm -f "${SECRETS_DIR}/${name}.auth"
+    echo "Removed per-config secret override for '${name}'. Run 'sudo ovpm sync' to fall back to shared." >&2
+  else
+    echo "No per-config secret staged for '${name}'." >&2
+  fi
+}
+
+secret_status() {
+  mapfile -t vpns < <(list_vpns)
+  if [[ ${#vpns[@]} -eq 0 ]]; then
+    echo "No VPN configs found in $VPN_DIR" >&2
+    return
+  fi
+  printf "%-12s %s\n" "NAME" "SECRET (staged)"
+  for name in "${vpns[@]}"; do
+    if [[ -f "${SECRETS_DIR}/${name}.auth" ]]; then
+      printf "%-12s %s\n" "$name" "per-config"
+    elif [[ -f "${SECRETS_DIR}/shared.auth" ]]; then
+      printf "%-12s %s\n" "$name" "shared"
+    else
+      printf "%-12s %s\n" "$name" "unmanaged"
+    fi
+  done
+}
+
+cmd_secret() {
+  case "${1:-}" in
+    set)
+      [[ $# -eq 3 ]] || { echo "Usage: ovpm secret set <name> <file>" >&2; exit 1; }
+      secret_set "$2" "$3"
+      ;;
+    set-all)
+      [[ $# -eq 2 ]] || { echo "Usage: ovpm secret set-all <file>" >&2; exit 1; }
+      secret_set_all "$2"
+      ;;
+    unset)
+      [[ $# -eq 2 ]] || { echo "Usage: ovpm secret unset <name>" >&2; exit 1; }
+      secret_unset "$2"
+      ;;
+    status)
+      secret_status
+      ;;
+    *)
+      echo "Usage: ovpm secret {set|set-all|unset|status}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# ---- shell completion ---------------------------------------------------------
+
+print_bash_completion() {
+  cat <<'EOF'
+_ovpm_completions() {
+  local cur subcommands
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  subcommands="start stop restart status list sync edit remove secret completion"
+
+  if [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
+    return
+  fi
+
+  case "${COMP_WORDS[1]}" in
+    start|edit|remove)
+      COMPREPLY=( $(compgen -W "$(ovpm list 2>/dev/null)" -- "$cur") )
+      ;;
+    secret)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "set set-all unset status" -- "$cur") )
+      elif [[ $COMP_CWORD -eq 3 && ( "${COMP_WORDS[2]}" == "set" || "${COMP_WORDS[2]}" == "unset" ) ]]; then
+        COMPREPLY=( $(compgen -W "$(ovpm list 2>/dev/null)" -- "$cur") )
+      fi
+      ;;
+    completion)
+      COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+      ;;
+  esac
+}
+complete -F _ovpm_completions ovpm
+EOF
+}
+
+print_zsh_completion() {
+  cat <<'EOF'
+#compdef ovpm
+
+_ovpm() {
+  local -a subcommands
+  subcommands=(start stop restart status list sync edit remove secret completion)
+
+  if (( CURRENT == 2 )); then
+    _describe 'command' subcommands
+    return
+  fi
+
+  case ${words[2]} in
+    start|edit|remove)
+      _values 'vpn' $(ovpm list 2>/dev/null)
+      ;;
+    secret)
+      if (( CURRENT == 3 )); then
+        _values 'action' set set-all unset status
+      elif (( CURRENT == 4 )) && [[ ${words[3]} == set || ${words[3]} == unset ]]; then
+        _values 'vpn' $(ovpm list 2>/dev/null)
+      fi
+      ;;
+    completion)
+      _values 'shell' bash zsh fish
+      ;;
+  esac
+}
+_ovpm
+EOF
+}
+
+print_fish_completion() {
+  cat <<'EOF'
+set -l subcommands start stop restart status list sync edit remove secret completion
+
+complete -c ovpm -f
+complete -c ovpm -n "not __fish_seen_subcommand_from $subcommands" -a "$subcommands"
+complete -c ovpm -n "__fish_seen_subcommand_from start edit remove" -a "(ovpm list 2>/dev/null)"
+complete -c ovpm -n "__fish_seen_subcommand_from secret" -a "set set-all unset status"
+complete -c ovpm -n "__fish_seen_subcommand_from secret; and __fish_seen_subcommand_from set unset" -a "(ovpm list 2>/dev/null)"
+complete -c ovpm -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
+EOF
+}
+
+cmd_completion() {
+  case "${1:-}" in
+    bash) print_bash_completion ;;
+    zsh)  print_zsh_completion ;;
+    fish) print_fish_completion ;;
+    *)
+      echo "Usage: ovpm completion {bash|zsh|fish}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# ---- dispatch -----------------------------------------------------------------
+
+case "${1:-}" in
+  start)      require_root; start_vpn "${2:-}" ;;
+  stop)       require_root; stop_vpn ;;
+  restart)    require_root; restart_vpn "${2:-}" ;;
+  status)     status_vpn ;;
+  list)       list_vpns ;;
+  sync)       require_root; shift; cmd_sync "$@" ;;
+  edit)       require_root; edit_target="${2:-}"; cmd_edit "$edit_target" ;;
+  remove)     require_root; remove_target="${2:-}"; cmd_remove "$remove_target" ;;
+  secret)     shift; cmd_secret "$@" ;;
+  completion) shift; cmd_completion "$@" ;;
+  *)          usage ;;
+esac

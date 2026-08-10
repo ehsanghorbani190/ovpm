@@ -1,0 +1,10 @@
+# Never track real VPN configs or credentials in this repo.
+*.ovpn
+*.auth
+credits*
+shared.auth*
+!shared.auth.example
+incoming/
+secrets/
+*.key
+*.pem

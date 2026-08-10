@@ -1,0 +1,142 @@
+# ovpm
+
+A small wrapper around OpenVPN client systemd units (`openvpn-client@<name>.service`),
+plus a directory-drop convention for installing `.ovpn` configs and managing their
+credentials, so you never have to go poking around in `/etc/openvpn/client` by hand.
+
+## Requirements
+
+- `systemd` with `openvpn-client@.service` templated unit configured
+- Configs live at `/etc/openvpn/client/<name>.ovpn`, with a `<name>.conf` symlink
+  pointing at it (this is what the systemd unit actually reads)
+
+## Commands
+
+```
+ovpm start [name]              Start a VPN (prompts if name omitted)
+ovpm stop                      Stop all running VPNs
+ovpm restart [name]            Stop then start a VPN
+ovpm status                    Show systemd status for all VPN units
+ovpm list                      List configured VPNs
+
+ovpm sync [--dry-run]          Install *.ovpn from the staging dir into
+                                /etc/openvpn/client, wiring up secrets
+
+ovpm edit [name]                Open a VPN's real .ovpn file in $EDITOR
+ovpm remove [name]               Delete a VPN's .ovpn + .conf
+
+ovpm secret set <name> <file>   Stage a per-config secret for one VPN
+ovpm secret set-all <file>      Stage a shared secret used by all VPNs
+ovpm secret unset <name>        Remove a per-config secret override
+ovpm secret status              Show which secret each VPN would use
+
+ovpm completion {bash|zsh|fish} Print a shell completion script
+```
+
+`start` / `stop` / `restart` / `status` / `sync` / `edit` / `remove` need root
+(`sudo ovpm ...`), since `/etc/openvpn/client` is root-owned. `list` and `secret *`
+only touch your own staging directory and don't need root.
+
+## Adding configs: directory-drop + `sync`
+
+Instead of hand-copying files into `/etc/openvpn/client` and wiring up symlinks
+yourself, drop a raw `.ovpn` file into your staging directory and run `sync`:
+
+```
+cp somewhere/newsite.ovpn ~/.config/ovpm/incoming/newsite.ovpn
+sudo ovpm sync
+```
+
+`sync` will, for every `*.ovpn` in the staging dir:
+
+- install it to `/etc/openvpn/client/<name>.ovpn` (mode `600`, `root:root`)
+- create/refresh the `/etc/openvpn/client/<name>.conf` symlink
+- resolve and wire up a secret if one is staged for it (see below)
+
+Staging directory defaults to `~/.config/ovpm/incoming/`. Override with the
+`OVPM_CONFIG_DIR` environment variable (staging lives at `$OVPM_CONFIG_DIR/incoming`).
+Note: this resolves against the real invoking user's home even when you run `sudo ovpm
+sync` (via `$SUDO_USER`), so staged files always come from your own account, not root's.
+
+Use `sync --dry-run` to preview what would happen without touching anything.
+
+## Secrets: per-config or shared
+
+Some setups want every config to share one login, others want per-site credentials.
+`ovpm` supports both, resolved in this order at `sync` time:
+
+1. `~/.config/ovpm/secrets/<name>.auth` — a secret dedicated to one config
+2. `~/.config/ovpm/secrets/shared.auth` — the default used by any config with no
+   override of its own
+3. Neither staged — the config's existing `auth-user-pass` line (if any) is left
+   completely untouched
+
+```
+# One shared login for everything
+ovpm secret set-all ~/creds/shared-login.txt
+sudo ovpm sync
+
+# Override just one config
+ovpm secret set office-vpn ~/creds/office-login.txt
+sudo ovpm sync
+
+# Go back to the shared login for that config
+ovpm secret unset office-vpn
+sudo ovpm sync
+```
+
+Each secret file is the standard OpenVPN `auth-user-pass` format — two lines,
+username then password. See `shared.auth.example` in this repo. `sync` installs
+whatever secret it resolves at `600`, `root:root`, and rewrites the *single*
+`auth-user-pass <path>` line inside the installed `.ovpn` to point at it. Configs
+using certificate-only auth (no `auth-user-pass` line at all) are never touched.
+
+**`sync` only ever manages files it installed itself.** It never reads, moves, or
+copies anything you haven't explicitly staged via `secret set`/`set-all`.
+
+## Shell completion
+
+`ovpm` can print its own completion script for bash, zsh, or fish:
+
+```sh
+# bash
+ovpm completion bash > ~/.local/share/bash-completion/completions/ovpm
+
+# zsh (make sure the target directory is on your $fpath)
+ovpm completion zsh > "${fpath[1]}/_ovpm"
+
+# fish
+ovpm completion fish > ~/.config/fish/completions/ovpm.fish
+```
+
+Completes subcommands, and for `start`/`edit`/`remove`/`secret set`/`secret unset`,
+completes VPN names pulled live from `ovpm list`.
+
+## Optional: DNS handling via `systemd-resolved`
+
+If your OpenVPN server pushes DNS settings and you want them applied through
+`systemd-resolved` instead of clobbering `/etc/resolv.conf` directly, add hooks like
+this inside the `.ovpn` file itself (before dropping it into the staging dir):
+
+```
+script-security 2
+up /usr/bin/update-systemd-resolved
+down /usr/bin/update-systemd-resolved
+
+dhcp-option DOMAIN-ROUTE .
+dhcp-option DNS 192.168.200.170
+```
+
+`update-systemd-resolved` ships with the `openvpn-update-systemd-resolved` package on
+most distros. This is entirely optional and has nothing to do with `ovpm` itself — it's
+just documented here since it's a common pairing with these configs.
+
+## Security notes
+
+- `.ovpn` files here typically embed a CA cert, client cert, and **client private
+  key**. Secret files contain plaintext credentials. None of this belongs in git —
+  `.gitignore` in this repo excludes `*.ovpn`, `*.auth`, `credits*`, `shared.auth*`,
+  `incoming/`, and `secrets/` for exactly this reason. A pre-commit hook also blocks
+  any staged content that looks like a private key or certificate, as a backstop.
+- `sync` always installs configs and secrets at `600`, `root:root` — tighter than the
+  `644` you'll get if you `cp` things into place by hand.
