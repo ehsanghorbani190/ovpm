@@ -6,7 +6,7 @@ UNIT_PREFIX="openvpn-client@"
 
 # ---- config/staging location -----------------------------------------------
 # Resolve the invoking user's home even when running under `sudo`, so
-# `sudo ovpm sync` still reads from the real user's staging dir instead of
+# `sudo ovpm sync` still reads from the real user's profiles dir instead of
 # root's. Falls back to $HOME when not run via sudo (or run as root directly).
 resolve_home() {
   if [[ -n "${SUDO_USER:-}" ]]; then
@@ -17,7 +17,7 @@ resolve_home() {
 }
 
 OVPM_CONFIG_DIR="${OVPM_CONFIG_DIR:-$(resolve_home)/.config/ovpm}"
-INCOMING_DIR="${OVPM_CONFIG_DIR}/incoming"
+PROFILES_DIR="${OVPM_CONFIG_DIR}/profiles"
 SECRETS_DIR="${OVPM_CONFIG_DIR}/secrets"
 
 usage() {
@@ -25,13 +25,14 @@ usage() {
 Usage: ovpm <command> [args]
 
 Commands:
-  start [name]              Start a VPN (prompts if name omitted)
+  start [name]              Start a VPN (auto-syncs profiles/ first;
+                             prompts if name omitted)
   stop                      Stop all running VPNs
-  restart                   Stop then start a VPN
+  restart                   Stop then start a VPN (also auto-syncs)
   status                    Show systemd status for all VPN units
   list                      List configured VPNs
 
-  sync [--dry-run]          Install *.ovpn from the staging dir into
+  sync [--dry-run]          Install *.ovpn from profiles/ into
                              /etc/openvpn/client, wiring up secrets
 
   edit [name]                Open a VPN's real .ovpn file in $EDITOR
@@ -45,9 +46,9 @@ Commands:
   completion {bash|zsh|fish} Print a shell completion script
 
 start/stop/restart/status/sync/edit/remove require root (run via sudo).
-list/secret operate on your local staging dir and don't need root.
+list/secret operate on your local profiles dir and don't need root.
 
-Staging dir: ${OVPM_CONFIG_DIR}
+Config dir: ${OVPM_CONFIG_DIR} (profiles/, secrets/)
 EOF
   exit 1
 }
@@ -100,6 +101,10 @@ running_vpns() {
 
 start_vpn() {
   local vpn="${1:-}"
+  # Auto-sync any newly dropped profiles first (quiet: stays silent unless
+  # there's actually something to install), so starting a VPN never requires
+  # a separate manual `ovpm sync` step first.
+  cmd_sync --quiet
   [[ -z "$vpn" ]] && vpn="$(select_vpn)"
   echo "Starting VPN: $vpn" >&2
   systemctl start "${UNIT_PREFIX}${vpn}.service"
@@ -131,7 +136,7 @@ status_vpn() {
 # ---- sync (directory-drop config install) -----------------------------------
 
 install_config() {
-  local name="$1" src="$2" dry_run="$3"
+  local name="$1" src="$2" dry_run="$3" quiet="${4:-false}"
   local dest="${VPN_DIR}/${name}.ovpn"
   local conf="${VPN_DIR}/${name}.conf"
   local per_secret="${SECRETS_DIR}/${name}.auth"
@@ -153,7 +158,37 @@ install_config() {
   local effective_kind="$secret_kind"
   [[ "$has_authline" == true ]] || effective_kind="none"
 
+  # Build what the installed .ovpn *should* look like (secret line patched in,
+  # if applicable) so we can detect whether anything would actually change.
+  # This also lets auto-sync-on-start stay truly silent when profiles/ still
+  # holds files from a previous sync that are already installed as-is, and
+  # lets --dry-run accurately preview real sync behavior instead of always
+  # claiming work would happen.
+  local expected
+  expected="$(mktemp)"
+  cp "$src" "$expected"
+  if [[ "$effective_kind" != "none" ]]; then
+    sed -i "s|^auth-user-pass .*|auth-user-pass ${secret_dest}|" "$expected"
+  fi
+
+  local changed=false
+  if [[ ! -e "$dest" ]] || ! cmp -s "$expected" "$dest"; then
+    changed=true
+  fi
+  if [[ "$(readlink "$conf" 2>/dev/null)" != "$dest" ]]; then
+    changed=true
+  fi
+  if [[ "$effective_kind" != "none" ]] \
+    && { [[ ! -e "$secret_dest" ]] || ! cmp -s "$secret_src" "$secret_dest"; }; then
+    changed=true
+  fi
+
   if [[ "$dry_run" == true ]]; then
+    rm -f "$expected"
+    if [[ "$changed" != true ]]; then
+      [[ "$quiet" == true ]] || echo "[dry-run] up to date: ${name} (secret: ${effective_kind})"
+      return 0
+    fi
     echo "[dry-run] would install ${name}.ovpn -> ${dest}"
     echo "[dry-run] would link  ${conf} -> ${dest}"
     if [[ "$effective_kind" != "none" ]]; then
@@ -166,34 +201,45 @@ install_config() {
     return 0
   fi
 
-  install -D -m 600 -o root -g root "$src" "$dest"
+  if [[ "$changed" != true ]]; then
+    rm -f "$expected"
+    [[ "$quiet" == true ]] || echo "Up to date: ${name} (secret: ${effective_kind})" >&2
+    return 0
+  fi
+
+  install -D -m 600 -o root -g root "$expected" "$dest"
+  rm -f "$expected"
   ln -sfn "$dest" "$conf"
 
   if [[ "$effective_kind" != "none" ]]; then
     install -D -m 600 -o root -g root "$secret_src" "$secret_dest"
-    sed -i "s|^auth-user-pass .*|auth-user-pass ${secret_dest}|" "$dest"
   fi
 
   echo "Synced ${name} (secret: ${effective_kind})" >&2
 }
 
 cmd_sync() {
-  local dry_run=false
-  [[ "${1:-}" == "--dry-run" ]] && dry_run=true
+  local dry_run=false quiet=false
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry_run=true ;;
+      --quiet)   quiet=true ;;
+    esac
+  done
 
-  mkdir -p "$INCOMING_DIR" "$SECRETS_DIR"
+  mkdir -p "$PROFILES_DIR" "$SECRETS_DIR"
 
   shopt -s nullglob
-  local files=("$INCOMING_DIR"/*.ovpn)
+  local files=("$PROFILES_DIR"/*.ovpn)
   shopt -u nullglob
 
   if [[ ${#files[@]} -eq 0 ]]; then
-    echo "No .ovpn files found in $INCOMING_DIR" >&2
+    [[ "$quiet" == true ]] || echo "No .ovpn files found in $PROFILES_DIR" >&2
     return 0
   fi
 
   for src in "${files[@]}"; do
-    install_config "$(basename "$src" .ovpn)" "$src" "$dry_run"
+    install_config "$(basename "$src" .ovpn)" "$src" "$dry_run" "$quiet"
   done
 }
 
@@ -271,9 +317,9 @@ secret_status() {
       kind="unmanaged"
     fi
     # Best-effort accuracy check (no root needed): if we still have this
-    # config's staged source in incoming/, and it has no auth-user-pass
+    # config's staged source in profiles/, and it has no auth-user-pass
     # line, any staged secret would be ignored by sync.
-    staged_src="${INCOMING_DIR}/${name}.ovpn"
+    staged_src="${PROFILES_DIR}/${name}.ovpn"
     if [[ "$kind" != "unmanaged" && -f "$staged_src" ]] && ! grep -q '^auth-user-pass' "$staged_src"; then
       note=" (no auth-user-pass line, ignored by sync)"
     fi

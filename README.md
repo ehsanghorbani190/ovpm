@@ -10,16 +10,35 @@ credentials, so you never have to go poking around in `/etc/openvpn/client` by h
 - Configs live at `/etc/openvpn/client/<name>.ovpn`, with a `<name>.conf` symlink
   pointing at it (this is what the systemd unit actually reads)
 
+## Installing
+
+No package yet — for now, install directly from this repo:
+
+```sh
+git clone /path/to/ovpm ~/ovpm   # or wherever you keep it
+sudo ln -sf ~/ovpm/ovpm /usr/local/bin/ovpm
+```
+
+That's it — `ovpm` is a single self-contained `bash` script with no build step.
+Requires `openvpn` and `systemd` (see [Requirements](#requirements) above).
+
+To update later, `git pull` inside the repo — the symlink always points at the
+current checkout, so there's nothing else to reinstall.
+
+To remove: delete the symlink (`sudo rm /usr/local/bin/ovpm`) and, if you installed
+any completions, the files listed in [Shell completion](#shell-completion) below.
+
 ## Commands
 
 ```
-ovpm start [name]              Start a VPN (prompts if name omitted)
+ovpm start [name]              Start a VPN, auto-syncing profiles/ first
+                                (prompts if name omitted)
 ovpm stop                      Stop all running VPNs
-ovpm restart [name]            Stop then start a VPN
+ovpm restart [name]            Stop then start a VPN (also auto-syncs)
 ovpm status                    Show systemd status for all VPN units
 ovpm list                      List configured VPNs
 
-ovpm sync [--dry-run]          Install *.ovpn from the staging dir into
+ovpm sync [--dry-run]          Install *.ovpn from profiles/ into
                                 /etc/openvpn/client, wiring up secrets
 
 ovpm edit [name]                Open a VPN's real .ovpn file in $EDITOR
@@ -35,26 +54,32 @@ ovpm completion {bash|zsh|fish} Print a shell completion script
 
 `start` / `stop` / `restart` / `status` / `sync` / `edit` / `remove` need root
 (`sudo ovpm ...`), since `/etc/openvpn/client` is root-owned. `list` and `secret *`
-only touch your own staging directory and don't need root.
+only touch your own profiles/secrets directory and don't need root.
 
 ## Adding configs: directory-drop + `sync`
 
 Instead of hand-copying files into `/etc/openvpn/client` and wiring up symlinks
-yourself, drop a raw `.ovpn` file into your staging directory and run `sync`:
+yourself, drop a raw `.ovpn` file into your profiles directory:
 
 ```
-cp somewhere/newsite.ovpn ~/.config/ovpm/incoming/newsite.ovpn
-sudo ovpm sync
+cp somewhere/newsite.ovpn ~/.config/ovpm/profiles/newsite.ovpn
+sudo ovpm start newsite
 ```
 
-`sync` will, for every `*.ovpn` in the staging dir:
+**`start`/`restart` auto-sync first** — dropping a file in and starting it is enough,
+no separate `sync` step required. Auto-sync stays quiet when there's nothing new, so
+it never adds noise to a normal `start`. Run `sudo ovpm sync` directly any time you
+want to install everything staged without starting anything (e.g. right after staging
+a secret).
+
+`sync` will, for every `*.ovpn` in the profiles dir:
 
 - install it to `/etc/openvpn/client/<name>.ovpn` (mode `600`, `root:root`)
 - create/refresh the `/etc/openvpn/client/<name>.conf` symlink
 - resolve and wire up a secret if one is staged for it (see below)
 
-Staging directory defaults to `~/.config/ovpm/incoming/`. Override with the
-`OVPM_CONFIG_DIR` environment variable (staging lives at `$OVPM_CONFIG_DIR/incoming`).
+Profiles directory defaults to `~/.config/ovpm/profiles/`. Override with the
+`OVPM_CONFIG_DIR` environment variable (profiles live at `$OVPM_CONFIG_DIR/profiles`).
 Note: this resolves against the real invoking user's home even when you run `sudo ovpm
 sync` (via `$SUDO_USER`), so staged files always come from your own account, not root's.
 
@@ -116,7 +141,7 @@ completes VPN names pulled live from `ovpm list`.
 
 If your OpenVPN server pushes DNS settings and you want them applied through
 `systemd-resolved` instead of clobbering `/etc/resolv.conf` directly, add hooks like
-this inside the `.ovpn` file itself (before dropping it into the staging dir):
+this inside the `.ovpn` file itself (before dropping it into the profiles dir):
 
 ```
 script-security 2
@@ -136,7 +161,11 @@ just documented here since it's a common pairing with these configs.
 - `.ovpn` files here typically embed a CA cert, client cert, and **client private
   key**. Secret files contain plaintext credentials. None of this belongs in git —
   `.gitignore` in this repo excludes `*.ovpn`, `*.auth`, `credits*`, `shared.auth*`,
-  `incoming/`, and `secrets/` for exactly this reason. A pre-commit hook also blocks
+  `profiles/`, and `secrets/` for exactly this reason. A pre-commit hook also blocks
   any staged content that looks like a private key or certificate, as a backstop.
 - `sync` always installs configs and secrets at `600`, `root:root` — tighter than the
   `644` you'll get if you `cp` things into place by hand.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
