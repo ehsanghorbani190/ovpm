@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VPN_DIR="/etc/openvpn/client"
+VPN_DIR="${OVPM_VPN_DIR:-/etc/openvpn/client}"
 UNIT_PREFIX="openvpn-client@"
 
 # ---- config/staging location -----------------------------------------------

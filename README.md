@@ -64,6 +64,30 @@ Since new profiles/secrets only get auto-installed by `start` when it's run as r
 `sudo` on your system, run `sudo ovpm sync` once after dropping in something new —
 after that, plain `ovpm start` picks it up.
 
+### Why `start`/`stop`/`restart`/`status` might not need `sudo` at all
+
+On many desktop Linux setups (this one included), a regular user can already run
+`systemctl start/stop` on *system* units like `openvpn-client@name.service` without
+`sudo`. That's not something `ovpm` grants — it's entirely up to `systemd`/`polkit`,
+the same as if you ran `systemctl start openvpn-client@name` yourself. Concretely, two
+things need to line up:
+
+1. Your user is in the **`wheel`** group (check with `groups $USER`).
+2. Polkit's default rules (`/usr/share/polkit-1/rules.d/50-default.rules`) declare
+   `wheel` an admin identity for *any* action requiring admin authentication —
+   including `org.freedesktop.systemd1.manage-units`, the action that gates
+   `systemctl start`/`stop` on system services.
+
+In practice this means the *first* admin-requiring action in a login session may
+prompt you for **your own password** (not root's) via a polkit agent, and — because
+that policy is `auth_admin_keep` for active sessions — polkit remembers you're
+authenticated for the rest of that session, so it can end up feeling like it never
+asks at all if something else already triggered that prompt earlier in the session.
+
+If you're **not** in `wheel` (or your distro's polkit rules differ), `start`/`stop`/
+`restart` will most likely fail with something like `Interactive authentication
+required` — in that case just run them with `sudo` too.
+
 ## Adding configs: directory-drop + `sync`
 
 Instead of hand-copying files into `/etc/openvpn/client` and wiring up symlinks
@@ -129,21 +153,36 @@ copies anything you haven't explicitly staged via `secret set`/`set-all`.
 
 ## Shell completion
 
-`ovpm` can print its own completion script for bash, zsh, or fish:
+`ovpm` can print its own completion script for bash, zsh, or fish (`ovpm completion
+{bash|zsh|fish}`). The easiest way to install it for whichever shells you have:
 
 ```sh
-# bash
-ovpm completion bash > ~/.local/share/bash-completion/completions/ovpm
-
-# zsh (make sure the target directory is on your $fpath)
-ovpm completion zsh > "${fpath[1]}/_ovpm"
-
-# fish
-ovpm completion fish > ~/.config/fish/completions/ovpm.fish
+scripts/install-completions.sh          # installs for every shell found on $PATH
+scripts/install-completions.sh fish     # or just specific ones
 ```
+
+- **fish** → `~/.config/fish/completions/ovpm.fish` (user-level, auto-loaded, no sudo)
+- **bash** → `~/.local/share/bash-completion/completions/ovpm` (needs the
+  `bash-completion` package installed to auto-load; otherwise `source` it from
+  `~/.bashrc` manually — the script tells you the exact line if it's missing)
+- **zsh** → `/usr/local/share/zsh/site-functions/_ovpm` (system-wide, needs `sudo`,
+  but it's already on `$fpath` by default so no `.zshrc` changes needed)
+
+Re-run any time (e.g. after pulling an update) — it's safe to overwrite.
 
 Completes subcommands, and for `start`/`edit`/`remove`/`secret set`/`secret unset`,
 completes VPN names pulled live from `ovpm list`.
+
+## Testing
+
+```sh
+tests/run.sh              # run everything
+tests/run.sh privilege    # only cases matching *privilege*
+```
+
+Every test runs in its own throwaway sandbox under `/tmp` — fake `VPN_DIR`, fake
+`OVPM_CONFIG_DIR`, a mocked `systemctl` — and never touches the real
+`/etc/openvpn/client` or your real `~/.config/ovpm`.
 
 ## Optional: DNS handling via `systemd-resolved`
 
