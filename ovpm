@@ -62,9 +62,13 @@ require_root() {
 # ---- core VPN listing / selection -------------------------------------------
 
 list_vpns() {
-  ls "$VPN_DIR"/*.conf 2>/dev/null \
-    | xargs -n1 basename \
-    | sed 's/\.conf$//'
+  shopt -s nullglob
+  local confs=("$VPN_DIR"/*.conf)
+  shopt -u nullglob
+  local f
+  for f in "${confs[@]}"; do
+    basename "$f" .conf
+  done
 }
 
 select_vpn() {
@@ -143,13 +147,21 @@ install_config() {
   local has_authline=false
   grep -q '^auth-user-pass' "$src" && has_authline=true
 
+  # A staged secret is only "effective" for this config if it actually has an
+  # auth-user-pass line to point at it. Otherwise (cert-only auth) report/act
+  # as if no secret applies, even if one happens to be staged.
+  local effective_kind="$secret_kind"
+  [[ "$has_authline" == true ]] || effective_kind="none"
+
   if [[ "$dry_run" == true ]]; then
     echo "[dry-run] would install ${name}.ovpn -> ${dest}"
     echo "[dry-run] would link  ${conf} -> ${dest}"
-    if [[ "$secret_kind" != "none" && "$has_authline" == true ]]; then
-      echo "[dry-run] would use ${secret_kind} secret -> ${secret_dest}"
-    elif [[ "$has_authline" == true ]]; then
-      echo "[dry-run] no secret staged for ${name}; auth-user-pass left as-is"
+    if [[ "$effective_kind" != "none" ]]; then
+      echo "[dry-run] would use ${effective_kind} secret -> ${secret_dest}"
+    elif [[ "$secret_kind" != "none" ]]; then
+      echo "[dry-run] ${name} has no auth-user-pass line; staged secret ignored"
+    else
+      echo "[dry-run] no secret staged for ${name}"
     fi
     return 0
   fi
@@ -157,14 +169,12 @@ install_config() {
   install -D -m 600 -o root -g root "$src" "$dest"
   ln -sfn "$dest" "$conf"
 
-  if [[ "$secret_kind" != "none" ]]; then
+  if [[ "$effective_kind" != "none" ]]; then
     install -D -m 600 -o root -g root "$secret_src" "$secret_dest"
-    if [[ "$has_authline" == true ]]; then
-      sed -i "s|^auth-user-pass .*|auth-user-pass ${secret_dest}|" "$dest"
-    fi
+    sed -i "s|^auth-user-pass .*|auth-user-pass ${secret_dest}|" "$dest"
   fi
 
-  echo "Synced ${name} (secret: ${secret_kind})" >&2
+  echo "Synced ${name} (secret: ${effective_kind})" >&2
 }
 
 cmd_sync() {
@@ -251,13 +261,23 @@ secret_status() {
   fi
   printf "%-12s %s\n" "NAME" "SECRET (staged)"
   for name in "${vpns[@]}"; do
+    local kind note staged_src
+    note=""
     if [[ -f "${SECRETS_DIR}/${name}.auth" ]]; then
-      printf "%-12s %s\n" "$name" "per-config"
+      kind="per-config"
     elif [[ -f "${SECRETS_DIR}/shared.auth" ]]; then
-      printf "%-12s %s\n" "$name" "shared"
+      kind="shared"
     else
-      printf "%-12s %s\n" "$name" "unmanaged"
+      kind="unmanaged"
     fi
+    # Best-effort accuracy check (no root needed): if we still have this
+    # config's staged source in incoming/, and it has no auth-user-pass
+    # line, any staged secret would be ignored by sync.
+    staged_src="${INCOMING_DIR}/${name}.ovpn"
+    if [[ "$kind" != "unmanaged" && -f "$staged_src" ]] && ! grep -q '^auth-user-pass' "$staged_src"; then
+      note=" (no auth-user-pass line, ignored by sync)"
+    fi
+    printf "%-12s %s%s\n" "$name" "$kind" "$note"
   done
 }
 
