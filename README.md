@@ -186,7 +186,7 @@ Every test runs in its own throwaway sandbox under `/tmp` — fake `VPN_DIR`, fa
 
 ## Optional: DNS handling via `systemd-resolved`
 
-If your OpenVPN server pushes DNS settings and you want them applied through
+If your OpenVPN server pushes DNS settings, and you want them applied through
 `systemd-resolved` instead of clobbering `/etc/resolv.conf` directly, add hooks like
 this inside the `.ovpn` file itself (before dropping it into the profiles dir):
 
